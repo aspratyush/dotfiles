@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# testgate: a machine-wide queue for heavy test/build commands, shared by every Claude Code session (and you).
+#
+#   testgate run [--label TEXT] -- CMD [ARGS...]   wait for a slot (FIFO) and enough free memory, then run CMD
+#                                                  contained (Linux: its own systemd cgroup scope with a memory cap
+#                                                  and low CPU/IO weight; elsewhere: its own process group). When CMD
+#                                                  ends or is interrupted, every process it left behind and every
+#                                                  container it started with `docker run` is removed.
+#   testgate status                                slots, running and queued commands, memory
+#   testgate reap                                  remove leftovers of dead runs
+#   testgate config                                print the effective settings
+#
+# Settings: ~/.config/testgate/config (shell syntax; environment variables of the same name win). Defaults are sized
+# from this machine's RAM and cores. See README.md next to this script's directory.
+set -uo pipefail
+
+TG_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")")/.." && pwd)"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/testgate/config"
+_env_overrides=$(declare -px 2>/dev/null | grep -E '^declare -x TESTGATE_' || true)
+# shellcheck disable=SC1090
+[[ -f $CONF ]] && source "$CONF"
+eval "$_env_overrides"  # the environment wins over the config file
+
+OS=$(uname -s)
+log() { printf 'testgate: %s\n' "$*" >&2; }
+alive() { [[ -n ${1:-} && $1 =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null; }
+mem_total_mb() {
+  if [[ -r /proc/meminfo ]]; then awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo
+  else echo $(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1048576 )); fi
+}
+mem_avail_mb() {
+  if [[ -r /proc/meminfo ]]; then awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo
+  else  # macOS: free + inactive + speculative pages
+    vm_stat 2>/dev/null | awk -v ps="$(sysctl -n hw.pagesize 2>/dev/null || echo 4096)" '
+      /Pages free|Pages inactive|Pages speculative/ {gsub(/\./,"",$NF); n+=$NF} END {print int(n*ps/1048576)}'
+  fi
+}
+cpu_count() { getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4; }
+to_mb() {  # 5G, 5120M, 5368709120 -> MB
+  local v=${1^^}
+  case $v in *G) echo $(( ${v%G} * 1024 )) ;; *M) echo "${v%M}" ;; *K) echo $(( ${v%K} / 1024 )) ;; *) echo $(( v / 1048576 )) ;; esac
+}
+
+# ---- defaults sized from the machine (15 GB / 12 cores gives 2 slots of 5G, start when 3.5 GB is free)
+TOTAL_MB=$(mem_total_mb); CPUS=$(cpu_count)
+_cap_mb=$(( TOTAL_MB / 3 )); (( _cap_mb < 3072 )) && _cap_mb=3072; (( _cap_mb > 8192 )) && _cap_mb=8192
+_slots=$(( (TOTAL_MB - 6144) * 10 / (_cap_mb * 9) )); (( _slots > CPUS / 4 )) && _slots=$(( CPUS / 4 )); (( _slots < 1 )) && _slots=1
+
+STATE="${TESTGATE_STATE:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/testgate-$(id -u)}/testgate}"
+SLOTS="${TESTGATE_SLOTS:-$_slots}"                      # heavy commands allowed at once, machine-wide
+MEM_MAX="${TESTGATE_MEM_MAX:-$(( (_cap_mb + 512) / 1024 ))G}"  # hard cap per run (Linux cgroup MemoryMax)
+MEM_HIGH="${TESTGATE_MEM_HIGH:-}"                       # optional soft cap (MemoryHigh). Off by default: without
+                                                        # swap a run above it is throttled to a crawl, not killed
+MIN_AVAIL_MB="${TESTGATE_MIN_AVAIL_MB:-$(( $(to_mb "$MEM_MAX") * 7 / 10 ))}"  # wait while less memory than this is free
+MEM_WAIT_S="${TESTGATE_MEM_WAIT_S:-180}"                # if nothing else is gated, start anyway after this long
+DOCKER_MEM="${TESTGATE_DOCKER_MEM:-2g}"                 # --memory added to `docker run` inside a run ('' = none)
+DOCKER_CPUS="${TESTGATE_DOCKER_CPUS:-}"                 # --cpus added to `docker run` inside a run ('' = none)
+NICE="${TESTGATE_NICE:-10}"
+CPU_WEIGHT="${TESTGATE_CPU_WEIGHT:-30}"                 # the desktop has 100: tests yield the CPU to your UI
+IO_WEIGHT="${TESTGATE_IO_WEIGHT:-30}"
+POLL_S="${TESTGATE_POLL_S:-2}"
+CGROUP="${TESTGATE_CGROUP:-auto}"                       # auto | off
+# Containers named <prefix><pid>-... by a test runner that removes them in its own EXIT trap: once <pid> is no longer
+# a process whose command line contains <match>, the container is an orphan. Space-separated prefix:match pairs.
+PID_CONTAINERS="${TESTGATE_PID_CONTAINERS:-}"
+
+command -v flock >/dev/null || { log "needs flock (Linux: util-linux; macOS: brew install flock)"; exit 2; }
+mkdir -p "$STATE/slots" "$STATE/queue" "$STATE/runs"
+
+use_cgroup() {
+  [[ $CGROUP != off && $OS == Linux ]] && command -v systemd-run >/dev/null &&
+    systemctl --user show-environment >/dev/null 2>&1
+}
+real_docker() {  # the docker binary, skipping our own shim
+  local IFS=: d
+  for d in $PATH; do [[ $d == "$TG_ROOT/shim" ]] && continue; [[ -x $d/docker ]] && { echo "$d/docker"; return; }; done
+}
+field() { sed -n "s/^$1=//p" "$2" 2>/dev/null; }
+
+# ---------------------------------------------------------------- reaping (idempotent, safe across live sessions)
+# A run is dead when its testgate process is gone, or the Claude session that started it is gone.
+run_dead() {  # run id
+  local f="$STATE/runs/$1" owner claude
+  [[ -f $f ]] || return 0
+  owner=$(field owner "$f"); claude=$(field claude_pid "$f")
+  alive "$owner" || return 0
+  [[ -n $claude ]] && ! alive "$claude" && return 0
+  return 1
+}
+
+stop_scope() {  # unit: SIGTERM everything in it (EXIT traps run), then SIGKILL after 20 s
+  systemctl --user kill --signal=SIGTERM "$1" >/dev/null 2>&1 || return 0
+  local i
+  for i in $(seq 1 40); do systemctl --user is-active --quiet "$1" 2>/dev/null || return 0; sleep 0.5; done
+  systemctl --user kill --signal=SIGKILL "$1" >/dev/null 2>&1
+  systemctl --user stop "$1" >/dev/null 2>&1 || true
+}
+
+stop_group() {  # process group id: the same, without cgroups
+  [[ $1 =~ ^[0-9]+$ ]] || return 0
+  kill -TERM -- "-$1" 2>/dev/null || return 0
+  local i
+  for i in $(seq 1 40); do kill -0 -- "-$1" 2>/dev/null || return 0; sleep 0.5; done
+  kill -KILL -- "-$1" 2>/dev/null || true
+}
+
+stop_run() {  # run file
+  local unit pgid
+  unit=$(field unit "$1"); pgid=$(field pgid "$1")
+  if [[ -n $unit ]]; then stop_scope "$unit"; elif [[ -n $pgid ]]; then stop_group "$pgid"; fi
+}
+
+remove_containers() {  # docker filter args...
+  local docker ids
+  docker=$(real_docker); [[ -n $docker ]] || return 0
+  ids=$("$docker" ps -aq "$@" 2>/dev/null) || return 0
+  # shellcheck disable=SC2086
+  [[ -n $ids ]] && "$docker" rm -f $ids >/dev/null 2>&1
+  return 0
+}
+
+reap() {
+  local quiet=${1:-} f id unit n=0 docker name pid pair prefix match
+  for f in "$STATE"/runs/*; do
+    [[ -f $f ]] || continue
+    id=${f##*/}
+    run_dead "$id" || continue
+    stop_run "$f"
+    remove_containers --filter "label=testgate.run=$id"
+    rm -f "$f"
+    n=$((n + 1))
+  done
+  if use_cgroup; then  # scopes whose run file is gone (testgate SIGKILLed before writing it, or state wiped)
+    while read -r unit _; do
+      [[ $unit == testgate-*.scope ]] || continue
+      id=${unit#testgate-}; id=${id%.scope}
+      [[ -f $STATE/runs/$id ]] && continue
+      stop_scope "$unit"; remove_containers --filter "label=testgate.run=$id"; n=$((n + 1))
+    done < <(systemctl --user list-units --plain --no-legend 'testgate-*.scope' 2>/dev/null)
+  fi
+  docker=$(real_docker)
+  if [[ -n $docker ]] && "$docker" info >/dev/null 2>&1; then
+    while read -r cid id; do  # labelled containers of runs that no longer exist
+      [[ -n $id && ! -f $STATE/runs/$id ]] || continue
+      "$docker" rm -f "$cid" >/dev/null 2>&1 && n=$((n + 1))
+    done < <("$docker" ps -a --filter label=testgate.run --format '{{.ID}} {{.Label "testgate.run"}}' 2>/dev/null)
+    for pair in $PID_CONTAINERS; do  # runner containers started outside testgate whose runner died untidily
+      prefix=${pair%%:*}; match=${pair#*:}
+      while read -r cid name; do
+        pid=${name#"$prefix"}; pid=${pid%%-*}
+        [[ $pid =~ ^[0-9]+$ ]] || continue
+        if alive "$pid" && ps -o command= -p "$pid" 2>/dev/null | grep -qF -- "$match"; then continue; fi
+        "$docker" rm -f "$cid" >/dev/null 2>&1 && n=$((n + 1))
+      done < <("$docker" ps -a --filter "name=$prefix" --format '{{.ID}} {{.Names}}' 2>/dev/null)
+    done
+  fi
+  for f in "$STATE"/queue/*; do  # queue tickets of waiters that died
+    [[ -f $f ]] || continue
+    alive "$(field owner "$f")" || rm -f "$f"
+  done
+  [[ -z $quiet ]] && log "reaped $n leftover(s)"
+  return 0
+}
+
+# ---------------------------------------------------------------- status
+status() {
+  local f held=0 id unit cur any=0
+  printf 'memory: %s MB available of %s MB; slots: %s; per-run cap: %s; containment: %s\n' "$(mem_avail_mb)" \
+    "$TOTAL_MB" "$SLOTS" "$MEM_MAX" "$(use_cgroup && echo cgroup || echo 'process group (no memory cap)')"
+  echo "running:"
+  for f in "$STATE"/runs/*; do
+    [[ -f $f ]] || continue
+    id=${f##*/}; unit=$(field unit "$f"); cur="-"
+    if [[ -n $unit ]]; then
+      cur=$(systemctl --user show -p MemoryCurrent --value "$unit" 2>/dev/null)
+      [[ $cur =~ ^[0-9]+$ ]] && cur="$((cur / 1048576)) MB" || cur="-"
+    fi
+    printf '  %-24s %-4s mem %-8s since %s  %s\n    %s\n' "$id" "$(run_dead "$id" && echo DEAD || echo live)" "$cur" \
+      "$(field started "$f")" "$(field cwd "$f")" "$(field cmd "$f")"
+    held=$((held + 1))
+  done
+  [[ $held == 0 ]] && echo "  (none)"
+  echo "queued (oldest first):"
+  for f in $(ls "$STATE/queue" 2>/dev/null | sort); do
+    printf '  %s  %s\n    %s\n' "$f" "$(field cwd "$STATE/queue/$f")" "$(field cmd "$STATE/queue/$f")"
+    any=1
+  done
+  [[ $any == 0 ]] && echo "  (none)"
+}
+
+# ---------------------------------------------------------------- run
+SLOT_FD=""; SLOT_NO=""; TICKET=""; RUN_ID=""; UNIT=""; PGID=""; CHILD=""
+
+cleanup() {
+  local rc=$?
+  trap '' INT TERM HUP
+  if [[ -n $UNIT ]]; then stop_scope "$UNIT"; elif [[ -n $PGID ]]; then stop_group "$PGID"; fi
+  [[ -n $RUN_ID ]] && remove_containers --filter "label=testgate.run=$RUN_ID"
+  [[ -n $RUN_ID ]] && rm -f "$STATE/runs/$RUN_ID"
+  [[ -n $TICKET ]] && rm -f "$TICKET"
+  exit "$rc"
+}
+
+others_running() {
+  local f
+  for f in "$STATE"/runs/*; do [[ -f $f && ${f##*/} != "$RUN_ID" ]] && ! run_dead "${f##*/}" && return 0; done
+  return 1
+}
+
+first_in_queue() {  # is our ticket the oldest one whose owner is alive?
+  local f
+  for f in $(ls "$STATE/queue" 2>/dev/null | sort); do
+    [[ $STATE/queue/$f == "$TICKET" ]] && return 0
+    alive "$(field owner "$STATE/queue/$f")" && return 1
+    rm -f "$STATE/queue/$f"
+  done
+  return 0
+}
+
+try_slot() {
+  local i fd
+  for ((i = 0; i < SLOTS; i++)); do
+    exec {fd}>"$STATE/slots/$i.lock"
+    if flock -n "$fd"; then SLOT_FD=$fd; SLOT_NO=$i; return 0; fi
+    exec {fd}>&-
+  done
+  return 1
+}
+
+run() {
+  local label=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --label) label=$2; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || { log "usage: testgate run [--label TEXT] -- CMD [ARGS...]"; exit 2; }
+  if [[ -n ${TESTGATE_RUN_ID:-} ]]; then exec "$@"; fi  # already inside a gated run: no nested queueing
+
+  local cmdline="${label:-$*}"
+  RUN_ID="$(date +%s)-$$"
+  trap cleanup EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  reap quiet
+
+  TICKET="$STATE/queue/$(date +%s)$(printf '%06d' $((RANDOM * 32768 + RANDOM)) | cut -c1-6)-$$"
+  printf 'owner=%s\ncwd=%s\ncmd=%s\n' "$$" "$PWD" "${cmdline:0:300}" >"$TICKET"
+  local waited=0 said=0 mem_since="" avail reason
+  while :; do
+    reason=""
+    if ! first_in_queue; then reason="queued behind an earlier command"
+    elif ! try_slot; then reason="all $SLOTS slot(s) busy"
+    else
+      avail=$(mem_avail_mb)
+      if ((avail < MIN_AVAIL_MB)); then
+        mem_since=${mem_since:-$waited}
+        if ! others_running && ((waited - mem_since >= MEM_WAIT_S)); then
+          log "WARNING: only ${avail} MB available (want ${MIN_AVAIL_MB}); nothing else is gated, starting anyway"
+          break
+        fi
+        reason="only ${avail} MB memory available (want ${MIN_AVAIL_MB})"
+        exec {SLOT_FD}>&-; SLOT_FD=""
+      else
+        break
+      fi
+    fi
+    if ((waited == 0 || waited - said >= 30)); then
+      log "waiting ${waited}s: $reason. 'testgate status' shows who is running."
+      said=$waited
+    fi
+    sleep "$POLL_S"; waited=$((waited + POLL_S))
+  done
+  rm -f "$TICKET"; TICKET=""
+  ((waited > 0)) && log "slot $SLOT_NO acquired after ${waited}s"
+
+  # The command, its children and anything they leave behind are contained together; the slot lock fd is inherited,
+  # so the slot stays held as long as any of them lives. `docker run` inside goes through the shim, which labels the
+  # container with this run (so it is removed afterwards) and caps its memory.
+  export TESTGATE_RUN_ID=$RUN_ID TESTGATE_DOCKER_MEM=$DOCKER_MEM TESTGATE_DOCKER_CPUS=$DOCKER_CPUS
+  export PATH="$TG_ROOT/shim:$PATH"
+  local meta
+  meta=$(printf 'owner=%s\nclaude_pid=%s\nsession=%s\nslot=%s\nstarted=%s\ncwd=%s\ncmd=%s\n' "$$" "${CLAUDE_PID:-}" \
+    "${CLAUDE_CODE_SESSION_ID:-}" "$SLOT_NO" "$(date '+%F %T')" "$PWD" "${cmdline:0:300}")
+  if use_cgroup; then
+    UNIT="testgate-$RUN_ID.scope"
+    printf '%s\nunit=%s\n' "$meta" "$UNIT" >"$STATE/runs/$RUN_ID"
+    local props=(-p "MemoryMax=$MEM_MAX" -p MemorySwapMax=0 -p "CPUWeight=$CPU_WEIGHT" -p "IOWeight=$IO_WEIGHT"
+      -p TimeoutStopSec=20)
+    [[ -n $MEM_HIGH ]] && props+=(-p "MemoryHigh=$MEM_HIGH")
+    systemd-run --user --scope --quiet --collect --unit="$UNIT" --nice="$NICE" "${props[@]}" -- "$@" &
+    CHILD=$!
+  else
+    set -m  # the background job becomes its own process group, so it can be stopped as a whole
+    nice -n "$NICE" "$@" &
+    CHILD=$!
+    set +m
+    PGID=$CHILD
+    printf '%s\npgid=%s\n' "$meta" "$PGID" >"$STATE/runs/$RUN_ID"
+  fi
+  local rc
+  wait "$CHILD" 2>/dev/null; rc=$?
+  CHILD=""
+  if [[ $rc == 137 && -n $UNIT ]]; then
+    log "the command was killed (exit 137): it probably exceeded the per-run memory cap $MEM_MAX"
+  fi
+  exit "$rc"
+}
+
+config() {
+  printf 'config file: %s (%s)\nstate: %s\nmachine: %s MB RAM, %s CPUs; containment: %s\n' "$CONF" \
+    "$([[ -f $CONF ]] && echo present || echo absent)" "$STATE" "$TOTAL_MB" "$CPUS" \
+    "$(use_cgroup && echo cgroup || echo 'process group (no memory cap)')"
+  printf 'slots=%s mem_max=%s mem_high=%s min_avail_mb=%s mem_wait_s=%s\n' "$SLOTS" "$MEM_MAX" "${MEM_HIGH:-off}" \
+    "$MIN_AVAIL_MB" "$MEM_WAIT_S"
+  printf 'docker_mem=%s docker_cpus=%s nice=%s cpu_weight=%s io_weight=%s\npid_containers=%s\n' "${DOCKER_MEM:-none}" \
+    "${DOCKER_CPUS:-none}" "$NICE" "$CPU_WEIGHT" "$IO_WEIGHT" "${PID_CONTAINERS:-none}"
+  printf 'hook=%s heavy_scripts=%s\n' "${TESTGATE_HOOK:-on}" "${TESTGATE_HEAVY_SCRIPTS:-none}"
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  run) run "$@" ;;
+  status) reap quiet; status ;;
+  reap|clean) reap ;;
+  config) config ;;
+  *) sed -n '2,14p' "$0"; exit 2 ;;
+esac

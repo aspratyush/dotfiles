@@ -1,0 +1,23 @@
+# testgate settings: copy to ~/.config/testgate/config (bootstrap.sh does this once) and edit for this machine.
+# Shell syntax. An environment variable of the same name wins. Anything left unset is sized from this machine:
+# `testgate config` prints what is in effect.
+
+# TESTGATE_SLOTS=2              # heavy commands allowed at once, across every Claude session and terminal
+# TESTGATE_MEM_MAX=5G           # hard cap per run, Linux only (killed with exit 137 above it); default: RAM/3, 3G..8G
+# TESTGATE_MIN_AVAIL_MB=3500    # a run waits until this much memory is free; default: 70% of the cap
+# TESTGATE_MEM_WAIT_S=180       # ...unless nothing else is gated: then it starts anyway after this long (warned)
+# TESTGATE_DOCKER_MEM=2g        # memory cap for containers a run starts with `docker run` ('' = none)
+# TESTGATE_DOCKER_CPUS=         # CPU cap for those containers ('' = none)
+# TESTGATE_NICE=10
+# TESTGATE_CPU_WEIGHT=30        # the desktop has 100: the UI stays responsive while tests run
+# TESTGATE_IO_WEIGHT=30
+# TESTGATE_CGROUP=auto          # off = process groups only (no memory cap), as on macOS
+# TESTGATE_HOOK=on              # off = the Claude Code hook stops blocking unwrapped test commands
+
+# Project test runners the hook should gate as well (file names), and the first arguments that make them light:
+# TESTGATE_HEAVY_SCRIPTS="run_tests.sh"
+# TESTGATE_LIGHT_SUBCOMMANDS="clean help status"
+
+# Containers a runner names <prefix><runner pid>-...: once that pid is no longer a process whose command line contains
+# <match>, `testgate reap` removes the container. Space-separated <prefix>:<match> pairs.
+# TESTGATE_PID_CONTAINERS="myproj-test-db-:run_tests.sh"

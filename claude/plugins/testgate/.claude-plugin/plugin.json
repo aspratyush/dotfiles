@@ -1,0 +1,5 @@
+{
+  "name": "testgate",
+  "version": "1.0.0",
+  "description": "Machine-wide queue, memory cap and cleanup for heavy test/build commands across concurrent Claude Code sessions"
+}

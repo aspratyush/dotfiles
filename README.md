@@ -12,6 +12,7 @@ Personal dev environment configuration and bootstrap for new machines.
 | `bash/.bashrc.local.template` | `~/.bashrc.local` (copied) | Machine-specific paths — **not committed** |
 | `gh/hosts.yml.template` | `~/.config/gh/hosts.yml` | 3-account gh CLI structure — no tokens |
 | `copilot/config.json.template` | `~/.copilot/config.json` (copied) | Preferences — no tokens |
+| `claude/` | `~/.claude` (links, settings merge, local plugin marketplace) | Claude Code config + the `testgate` plugin — see [claude/README.md](claude/README.md) |
 | `bootstrap.sh` | run once on a new device | |
 
 ## Bootstrap a new device
@@ -30,7 +31,8 @@ The script will:
 3. Copy `~/.bashrc.local` from template — **edit this with machine-specific paths**
 4. Install git-lfs hooks
 5. Copy Copilot CLI preferences (no tokens)
-6. Walk through `gh auth login` for all three accounts
+6. Set up Claude Code: link authored files, merge `claude/settings.base.json`, install the `testgate` plugin ([claude/README.md](claude/README.md))
+7. Walk through `gh auth login` for all three accounts
 
 ## After bootstrap — manual steps
 

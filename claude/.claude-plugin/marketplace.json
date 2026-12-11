@@ -1,0 +1,11 @@
+{
+  "name": "dotfiles",
+  "owner": { "name": "dotfiles" },
+  "plugins": [
+    {
+      "name": "testgate",
+      "source": "./plugins/testgate",
+      "description": "Machine-wide queue, memory cap and cleanup for heavy test/build commands across concurrent Claude Code sessions"
+    }
+  ]
+}
