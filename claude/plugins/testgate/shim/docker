@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# testgate docker shim: on PATH only inside `testgate run`. `docker run ...` gets a label naming the run (so testgate
+# removes the container when the run ends, however it ends) and the per-run container memory/CPU cap. Every other
+# docker command passes through untouched.
+self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+real=""
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  [[ $d == "$self_dir" ]] && continue
+  [[ -x $d/docker ]] && { real=$d/docker; break; }
+done
+[[ -n $real ]] || { echo "testgate shim: no docker binary on PATH" >&2; exit 127; }
+
+if [[ ${1:-} == run && -n ${TESTGATE_RUN_ID:-} ]]; then
+  shift
+  extra=(--label "testgate.run=$TESTGATE_RUN_ID")
+  [[ -n ${TESTGATE_DOCKER_MEM:-} ]] && extra+=(--memory "$TESTGATE_DOCKER_MEM")
+  [[ -n ${TESTGATE_DOCKER_CPUS:-} ]] && extra+=(--cpus "$TESTGATE_DOCKER_CPUS")
+  exec "$real" run "${extra[@]}" "$@"
+fi
+exec "$real" "$@"

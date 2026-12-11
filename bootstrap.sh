@@ -154,6 +154,10 @@ else
   warn "  Review $DOTFILES_DIR/copilot/config.json.template for any new preferences."
 fi
 
+# ── 5b. Claude Code (authored files, settings merge, plugins, testgate) ─────
+info "Setting up Claude Code..."
+"$DOTFILES_DIR/claude/install.sh" || warn "  claude/install.sh failed — re-run it after fixing the cause."
+
 # Returns 0 if the given user is already authenticated on the given hostname.
 # Captures gh output first (with || true) so pipefail can't fire on gh's exit code.
 gh_logged_in() {
