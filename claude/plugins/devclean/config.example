@@ -1,0 +1,18 @@
+# devclean settings: copy to ~/.config/devclean/config (install.sh does this once) and edit for this machine.
+# Shell syntax. An environment variable of the same name wins. `devclean config` prints what is in effect.
+
+# Main checkouts whose worktrees are cleaned once their pull request is merged on GitHub (space-separated).
+# Nothing is touched until this is set. The GitHub repositories come from each checkout's remotes.
+# DEVCLEAN_REPOS="~/src/project-a ~/src/project-b"
+
+# DEVCLEAN_REMOVE_AFTER_DAYS=7   # remove a merged worktree this long after the merge (0 = keep worktrees, clean their
+                                 # build output only). Build output goes as soon as the merge is seen.
+# DEVCLEAN_ARTIFACTS="node_modules .venv .next .turbo .pytest_cache .mypy_cache .ruff_cache"  # only if git-ignored
+# DEVCLEAN_ARTIFACT_DEPTH=4      # how deep in a worktree to look for them
+# DEVCLEAN_QUIET_HOURS=6         # a worktree committed to, checked out or rebuilt this recently is left alone
+
+# DEVCLEAN_SCRATCH_IDLE_DAYS=3   # Claude Code scratchpads with no file changed this long (0 = off)
+# DEVCLEAN_TMP_GLOBS=""          # other temp paths of yours to delete, e.g. "/tmp/myproj-evidence.*"
+# DEVCLEAN_TMP_AGE_DAYS=2
+# DEVCLEAN_DOCKER=on             # unused anonymous volumes older than a day, dangling images (named volumes: never)
+# DEVCLEAN_CACHE_MAX_GB=5        # clear the pip / npm cache once it is above this (0 = off)

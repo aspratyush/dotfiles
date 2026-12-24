@@ -40,3 +40,6 @@ committed.
 
 - [`plugins/testgate`](plugins/testgate/README.md): a machine-wide queue, memory cap and cleanup for heavy test and
   build commands across concurrent Claude Code sessions.
+- [`plugins/devclean`](plugins/devclean/README.md): an hourly systemd user timer that deletes the build output of
+  worktrees whose pull request merged, removes those worktrees a week later, and clears idle Claude scratchpads,
+  unused docker volumes and oversized pip/npm caches.

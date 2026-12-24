@@ -1,0 +1,10 @@
+[Unit]
+Description=devclean: reclaim disk from merged-PR worktrees and dev caches
+Documentation=file://%h/.local/bin/devclean
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/devclean
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
