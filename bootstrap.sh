@@ -154,7 +154,7 @@ else
   warn "  Review $DOTFILES_DIR/copilot/config.json.template for any new preferences."
 fi
 
-# ── 5b. Claude Code (authored files, settings merge, plugins, testgate) ─────
+# ── 5b. Claude Code (authored files, settings merge, plugins, testgate, devclean) ─
 info "Setting up Claude Code..."
 "$DOTFILES_DIR/claude/install.sh" || warn "  claude/install.sh failed — re-run it after fixing the cause."
 

@@ -12,7 +12,7 @@ Personal dev environment configuration and bootstrap for new machines.
 | `bash/.bashrc.local.template` | `~/.bashrc.local` (copied) | Machine-specific paths — **not committed** |
 | `gh/hosts.yml.template` | `~/.config/gh/hosts.yml` | 3-account gh CLI structure — no tokens |
 | `copilot/config.json.template` | `~/.copilot/config.json` (copied) | Preferences — no tokens |
-| `claude/` | `~/.claude` (links, settings merge, local plugin marketplace) | Claude Code config + the `testgate` plugin — see [claude/README.md](claude/README.md) |
+| `claude/` | `~/.claude` (links, settings merge, local plugin marketplace) | Claude Code config + the `testgate` and `devclean` plugins — see [claude/README.md](claude/README.md) |
 | `bootstrap.sh` | run once on a new device | |
 
 ## Bootstrap a new device
@@ -31,14 +31,15 @@ The script will:
 3. Copy `~/.bashrc.local` from template — **edit this with machine-specific paths**
 4. Install git-lfs hooks
 5. Copy Copilot CLI preferences (no tokens)
-6. Set up Claude Code: link authored files, merge `claude/settings.base.json`, install the `testgate` plugin ([claude/README.md](claude/README.md))
+6. Set up Claude Code: link authored files, merge `claude/settings.base.json`, install the `testgate` and `devclean` plugins, enable the hourly `devclean` timer ([claude/README.md](claude/README.md))
 7. Walk through `gh auth login` for all three accounts
 
 ## After bootstrap — manual steps
 
 1. **SSH keys**: generate a keypair (`ssh-keygen`) and register the public key with each host
 2. **`~/.bashrc.local`**: fill in CUDA paths, venv paths, SM tool paths for this machine
-3. **EC2 SSH entries**: add any active EC2 hosts to `~/.ssh/config` locally (ephemeral IPs not committed)
+3. **Disk clean-up**: set `DEVCLEAN_REPOS` in `~/.config/devclean/config` to the checkouts whose merged-PR worktrees should be cleaned, then check with `devclean status` ([claude/plugins/devclean/README.md](claude/plugins/devclean/README.md))
+4. **EC2 SSH entries**: add any active EC2 hosts to `~/.ssh/config` locally (ephemeral IPs not committed)
 
 ## Accounts
 

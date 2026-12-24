@@ -26,6 +26,8 @@ committed.
    re-points the marketplace;
 4. links `~/.local/bin/testgate`, writes `~/.config/testgate/config` from the template once, and suggests the
    zram/earlyoom script if the machine has no swap.
+5. links `~/.local/bin/devclean`, writes `~/.config/devclean/config` from the template once, and enables its hourly
+   systemd user timer. Set `DEVCLEAN_REPOS` in that file afterwards ([plugins/devclean](plugins/devclean/README.md#set-up-on-a-machine)).
 
 ## Add things
 

@@ -73,7 +73,10 @@ def expand(p):
 
 
 def run(*cmd, cwd=None, check=False):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError:  # a machine without gh, ssh or docker: that step is skipped
+        r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not installed")
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()}")
     return r
