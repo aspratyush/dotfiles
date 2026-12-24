@@ -5,6 +5,7 @@
 #   3. register this directory as the local plugin marketplace "dotfiles" and install its plugins (loaded in place,
 #      so a `git pull` here updates them at the next session start or /reload-plugins)
 #   4. testgate: CLI on PATH for your terminals too, ~/.config/testgate/config from the template once
+#   5. devclean: CLI on PATH, ~/.config/devclean/config from the template once, hourly systemd user timer (Linux)
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -69,4 +70,24 @@ fi
 if [[ $(uname -s) == Linux ]] && ! swapon --show 2>/dev/null | grep -q . ; then
   warn "This machine has no swap: a memory spike freezes the desktop instead of killing one process. Review, then run:"
   warn "  sudo $DIR/plugins/testgate/system/install-system-guards.sh   (zram swap + earlyoom, Debian/Ubuntu)"
+fi
+
+# 5. devclean
+info "Linking ~/.local/bin/devclean..."
+ln -sfn "$DIR/plugins/devclean/bin/devclean" "$HOME/.local/bin/devclean"
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/devclean/config"
+if [[ ! -f $conf ]]; then
+  mkdir -p "$(dirname "$conf")"
+  cp "$DIR/plugins/devclean/config.example" "$conf"
+  warn "  Wrote $conf from the template: set DEVCLEAN_REPOS there, or devclean cleans no worktrees."
+fi
+if [[ $(uname -s) == Linux ]] && systemctl --user show-environment >/dev/null 2>&1; then
+  units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$units"
+  for u in devclean.service devclean.timer; do ln -sfn "$DIR/plugins/devclean/system/$u" "$units/$u"; done
+  systemctl --user daemon-reload
+  systemctl --user enable --now devclean.timer >/dev/null 2>&1 && info "  devclean.timer enabled (hourly)." \
+    || warn "  could not enable devclean.timer"
+else
+  warn "No systemd user session: run 'devclean' from cron or by hand."
 fi

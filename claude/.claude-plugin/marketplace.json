@@ -1,11 +1,18 @@
 {
   "name": "dotfiles",
-  "owner": { "name": "dotfiles" },
+  "owner": {
+    "name": "dotfiles"
+  },
   "plugins": [
     {
       "name": "testgate",
       "source": "./plugins/testgate",
       "description": "Machine-wide queue, memory cap and cleanup for heavy test/build commands across concurrent Claude Code sessions"
+    },
+    {
+      "name": "devclean",
+      "source": "./plugins/devclean",
+      "description": "Hourly disk clean-up: worktrees of merged pull requests, idle Claude scratchpads, unused docker volumes, oversized pip/npm caches"
     }
   ]
 }

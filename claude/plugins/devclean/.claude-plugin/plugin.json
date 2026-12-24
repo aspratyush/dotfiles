@@ -1,0 +1,5 @@
+{
+  "name": "devclean",
+  "version": "1.0.0",
+  "description": "Hourly disk clean-up: worktrees of merged pull requests, idle Claude scratchpads, unused docker volumes, oversized pip/npm caches"
+}

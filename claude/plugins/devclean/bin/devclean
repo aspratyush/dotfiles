@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""devclean: give back the disk that merged pull requests and old dev runs leave behind.
+
+  devclean [--dry-run]   one pass (the systemd user timer runs it every hour)
+  devclean status        what a pass would do now, deleting nothing (same as --dry-run)
+  devclean config        print the effective settings
+
+One pass, step by step (a step whose setting is 0 or empty is off):
+  1. Worktrees of DEVCLEAN_REPOS whose pull request is merged on GitHub:
+     - their git-ignored build output (DEVCLEAN_ARTIFACTS: node_modules, .venv, .next, ...) is deleted at once;
+     - the worktree itself is removed DEVCLEAN_REMOVE_AFTER_DAYS after the merge, but only if it is clean, its HEAD
+       is exactly what was merged (the PR head, an ancestor of it, or the merge commit) and nothing is working in it.
+     A worktree with commits that were never in a merged pull request is never touched. Nor is one that some process
+     has as its working directory, or whose git state or build output changed in the last DEVCLEAN_QUIET_HOURS.
+  2. Claude Code scratchpads (<tmp>/claude-<uid>/s/<session>) with no file changed for DEVCLEAN_SCRATCH_IDLE_DAYS.
+  3. Paths matching DEVCLEAN_TMP_GLOBS, owned by you and older than DEVCLEAN_TMP_AGE_DAYS.
+  4. Docker (DEVCLEAN_DOCKER=on): anonymous volumes no container uses, older than a day, and dangling images.
+  5. The pip and npm caches, once one is above DEVCLEAN_CACHE_MAX_GB and no pip or npm is running.
+
+Settings: ~/.config/devclean/config (shell KEY=value lines); an environment variable of the same name wins.
+Output goes to stdout; under the timer read it with `journalctl --user -u devclean`.
+"""
+import calendar
+import fcntl
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.path.expanduser("~")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "devclean", "config")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "devclean")
+DEFAULTS = {
+    "DEVCLEAN_REPOS": "",
+    "DEVCLEAN_REMOVE_AFTER_DAYS": "7",
+    "DEVCLEAN_ARTIFACTS": "node_modules .venv .next .turbo .pytest_cache .mypy_cache .ruff_cache",
+    "DEVCLEAN_ARTIFACT_DEPTH": "4",
+    "DEVCLEAN_QUIET_HOURS": "6",
+    "DEVCLEAN_SCRATCH_IDLE_DAYS": "3",
+    "DEVCLEAN_TMP_GLOBS": "",
+    "DEVCLEAN_TMP_AGE_DAYS": "2",
+    "DEVCLEAN_DOCKER": "on",
+    "DEVCLEAN_CACHE_MAX_GB": "5",
+}
+DAY = 86400
+NOW = time.time()
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.isfile(CONF):
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                m = re.match(r"(?:export\s+)?(DEVCLEAN_[A-Z_]+)=(.*)$", line)
+                if m:
+                    words = shlex.split(m.group(2), comments=True)
+                    cfg[m.group(1)] = " ".join(words)
+    for k in DEFAULTS:
+        if k in os.environ:
+            cfg[k] = os.environ[k]
+    return cfg
+
+
+def expand(p):
+    return os.path.abspath(os.path.expandvars(os.path.expanduser(p)))
+
+
+def run(*cmd, cwd=None, check=False):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError:  # a machine without gh, ssh or docker: that step is skipped
+        r = subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]}: not installed")
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()}")
+    return r
+
+
+def git(repo, *args):
+    return run("git", "-C", repo, *args)
+
+
+def size_of(path):
+    r = run("du", "-sxb", path)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024 or unit == "G":
+            return f"{n:.0f}{unit}" if unit in ("B", "K") else f"{n:.1f}{unit}"
+        n /= 1024
+    return str(n)
+
+
+class Pass:
+    def __init__(self, dry):
+        self.dry = dry
+        self.freed = 0
+
+    def say(self, msg):
+        print(("would: " if self.dry else "") + msg, flush=True)
+
+    def delete(self, path, why):
+        n = size_of(path)
+        self.say(f"delete {path} ({human(n)}): {why}")
+        if not self.dry:
+            shutil.rmtree(path, ignore_errors=True) if os.path.isdir(path) and not os.path.islink(path) \
+                else os.unlink(path)
+        self.freed += n
+
+
+# ---------- processes ----------
+
+def process_cwds():
+    cwds = []
+    if os.path.isdir("/proc"):
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                try:
+                    cwds.append(os.readlink(f"/proc/{p}/cwd"))
+                except OSError:
+                    pass
+    else:  # macOS: lsof prints the cwd of each process as an 'n' line
+        r = run("lsof", "-a", "-d", "cwd", "-Fn")
+        cwds = [l[1:] for l in r.stdout.splitlines() if l.startswith("n")]
+    return cwds
+
+
+def in_use(path, cwds):
+    return any(c == path or c.startswith(path + "/") for c in cwds)
+
+
+def installers_running():
+    pat = re.compile(r"(^|/)(npm|npx|pip3?|uv)(\0|$)|npm-cli\.js|(^|/)pip3?\0install")
+    for p in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if p.isdigit():
+            try:
+                with open(f"/proc/{p}/cmdline", "rb") as f:
+                    if pat.search(f.read().decode(errors="replace")):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+# ---------- step 1: worktrees of merged pull requests ----------
+
+def worktrees(repo):
+    out = git(repo, "worktree", "list", "--porcelain").stdout
+    entries, cur = [], {}
+    for line in out.splitlines() + [""]:
+        if not line:
+            if cur:
+                entries.append(cur)
+            cur = {}
+            continue
+        k, _, v = line.partition(" ")
+        cur[k] = v or True
+    return entries[1:]  # the first entry is the main checkout
+
+
+_ssh_hosts = {}
+
+
+def real_host(host):
+    if host not in _ssh_hosts:
+        r = run("ssh", "-G", host)
+        m = re.search(r"^hostname (\S+)", r.stdout, re.M)
+        _ssh_hosts[host] = m.group(1) if m else host
+    return _ssh_hosts[host]
+
+
+def github_repos(repo):
+    found = []
+    for line in git(repo, "remote", "-v").stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        url = parts[1]
+        m = re.match(r"https?://(?:[^@/]+@)?([^/:]+)(?::\d+)?/([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+        if m:
+            host = m.group(1)
+        else:
+            m = re.match(r"(?:ssh://)?(?:[^@/]+@)?([^/:]+)[:/](?:\d+/)?([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+            if not m:
+                continue
+            host = real_host(m.group(1))
+        slug = f"{host}/{m.group(2)}/{m.group(3)}"
+        if slug not in found:
+            found.append(slug)
+    return found
+
+
+_merged = {}
+
+
+def merged_prs(slug):
+    if slug not in _merged:
+        r = run("gh", "pr", "list", "-R", slug, "--state", "merged", "--limit", "300",
+                "--json", "number,headRefName,headRefOid,mergeCommit,mergedAt")
+        if r.returncode:
+            print(f"devclean: skipping {slug}: gh: {r.stderr.strip().splitlines()[-1:] or ['failed']}", flush=True)
+            _merged[slug] = []
+        else:
+            _merged[slug] = json.loads(r.stdout or "[]")
+    return _merged[slug]
+
+
+def is_ancestor(repo, a, b):
+    return git(repo, "merge-base", "--is-ancestor", a, b).returncode == 0
+
+
+def match_pr(repo, wt, slugs):
+    """(pr, exact): exact means HEAD holds nothing that was not merged."""
+    head = wt.get("HEAD", "")
+    branch = wt.get("branch", "")
+    branch = branch[len("refs/heads/"):] if isinstance(branch, str) and branch.startswith("refs/heads/") else ""
+    by_name = None
+    m = re.fullmatch(r"pr-(\d+)", os.path.basename(wt["worktree"]))
+    if m:  # a worktree named pr-<N>: that pull request first, when HEAD is what it merged
+        for slug in slugs:
+            for pr in merged_prs(slug):
+                if pr["number"] == int(m.group(1)) and (
+                        head in (pr["headRefOid"], (pr.get("mergeCommit") or {}).get("oid"))
+                        or is_ancestor(repo, head, pr["headRefOid"])):
+                    return pr, True
+    for slug in slugs:
+        for pr in merged_prs(slug):
+            merge_oid = (pr.get("mergeCommit") or {}).get("oid")
+            if branch:  # a branch worktree must be the PR's own branch: a new branch off main is not "merged"
+                if pr["headRefName"] == branch and (head == pr["headRefOid"] or is_ancestor(repo, head, pr["headRefOid"])):
+                    return pr, True
+            elif head in (pr["headRefOid"], merge_oid):
+                return pr, True
+            if m and pr["number"] == int(m.group(1)) and by_name is None:
+                by_name = pr
+    return (by_name, False) if by_name else (None, False)
+
+
+def artifact_dirs(path, names, depth):
+    found = []
+    base = path.rstrip("/").count("/")
+    for root, dirs, _ in os.walk(path):
+        if root.count("/") - base >= depth:
+            dirs[:] = []
+        hit = [d for d in dirs if d in names]
+        found += [os.path.join(root, d) for d in hit]
+        dirs[:] = [d for d in dirs if d not in names and d != ".git"]
+    return found
+
+
+def recently_active(repo, wt_path, artifacts, quiet_s):
+    gitdir = git(wt_path, "rev-parse", "--absolute-git-dir").stdout.strip()
+    # HEAD and its reflog move on commit, checkout and reset; the index is left out because a mere `git status`
+    # rewrites it. Edits that were never committed make the worktree unclean, which keeps it anyway.
+    probes = [os.path.join(gitdir, f) for f in ("HEAD", "logs/HEAD")] + artifacts
+    newest = max((os.path.getmtime(p) for p in probes if os.path.exists(p)), default=0)
+    return NOW - newest < quiet_s
+
+
+def merged_worktrees(cfg, ps, cwds):
+    names = set(cfg["DEVCLEAN_ARTIFACTS"].split())
+    depth = int(cfg["DEVCLEAN_ARTIFACT_DEPTH"])
+    keep_days = float(cfg["DEVCLEAN_REMOVE_AFTER_DAYS"])
+    quiet_s = float(cfg["DEVCLEAN_QUIET_HOURS"]) * 3600
+    for repo in map(expand, cfg["DEVCLEAN_REPOS"].split()):
+        if not os.path.isdir(repo):
+            print(f"devclean: {repo} does not exist", flush=True)
+            continue
+        if not ps.dry:
+            git(repo, "worktree", "prune")
+        slugs = github_repos(repo)
+        for wt in worktrees(repo):
+            path = wt["worktree"]
+            if wt.get("locked") or wt.get("bare") or wt.get("prunable") or not os.path.isdir(path):
+                continue
+            pr, exact = match_pr(repo, wt, slugs)
+            if not pr:
+                continue
+            label = f"{os.path.basename(path)} (PR #{pr['number']} merged {pr['mergedAt'][:10]})"
+            if in_use(path, cwds):
+                print(f"devclean: {label}: a process is working in it, left alone", flush=True)
+                continue
+            arts = [a for a in artifact_dirs(path, names, depth)
+                    if git(path, "check-ignore", "-q", a).returncode == 0]  # never anything git tracks
+            if recently_active(repo, path, arts, quiet_s):
+                print(f"devclean: {label}: used in the last {cfg['DEVCLEAN_QUIET_HOURS']} h, left alone", flush=True)
+                continue
+            for a in arts:
+                ps.delete(a, f"build output of {label}")
+            if not exact or keep_days <= 0:
+                continue
+            merged_at = calendar.timegm(time.strptime(pr["mergedAt"][:19], "%Y-%m-%dT%H:%M:%S"))  # GitHub gives UTC
+            if NOW - merged_at < keep_days * DAY:
+                continue
+            if git(path, "status", "--porcelain").stdout.strip():
+                print(f"devclean: {label}: has uncommitted changes, kept", flush=True)
+                continue
+            n = size_of(path)
+            ps.say(f"remove worktree {path} ({human(n)}): {label}, over {keep_days:g} days ago")
+            if not ps.dry:
+                r = git(repo, "worktree", "remove", path)  # git itself refuses an unclean worktree
+                if r.returncode:
+                    print(f"devclean: {label}: git refused: {r.stderr.strip()}", flush=True)
+                    continue
+            ps.freed += n
+
+
+# ---------- steps 2-5 ----------
+
+def newest_mtime(path, newer_than):
+    """Newest file mtime under path; stops early once one is newer than newer_than. 0 if it holds no file."""
+    newest = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                t = os.lstat(os.path.join(root, f)).st_mtime
+            except OSError:
+                continue
+            if t > newest:
+                newest = t
+                if t > newer_than:
+                    return newest
+    return newest
+
+
+def scratchpads(cfg, ps, cwds):
+    idle = float(cfg["DEVCLEAN_SCRATCH_IDLE_DAYS"])
+    if idle <= 0:
+        return
+    uid = os.getuid()
+    for tmp in {tempfile.gettempdir(), "/tmp"}:
+        for d in glob.glob(os.path.join(tmp, f"claude-{uid}", "s", "*")):
+            if in_use(d, cwds):
+                continue
+            t = newest_mtime(d, NOW - idle * DAY)
+            if t and NOW - t > idle * DAY:
+                ps.delete(d, f"Claude scratchpad idle {int((NOW - t) / DAY)} days")
+
+
+def tmp_globs(cfg, ps, cwds):
+    age = float(cfg["DEVCLEAN_TMP_AGE_DAYS"])
+    for pat in cfg["DEVCLEAN_TMP_GLOBS"].split():
+        for p in glob.glob(expand(pat)):
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if st.st_uid == os.getuid() and NOW - st.st_mtime > age * DAY and not in_use(p, cwds):
+                ps.delete(p, f"matches {pat}, older than {age:g} days")
+
+
+def docker(cfg, ps):
+    if cfg["DEVCLEAN_DOCKER"].lower() not in ("on", "1", "yes", "true") or not shutil.which("docker"):
+        return
+    r = run("docker", "volume", "ls", "-qf", "dangling=true")
+    if r.returncode:
+        return
+    for v in r.stdout.split():
+        info = run("docker", "volume", "inspect", v).stdout
+        try:
+            meta = json.loads(info)[0]
+        except (ValueError, IndexError):
+            continue
+        if "com.docker.volume.anonymous" not in (meta.get("Labels") or {}):
+            continue  # a named volume may hold a database someone wants: never touched
+        created = meta.get("CreatedAt", "")[:19]
+        try:
+            age = NOW - (time.mktime(time.strptime(created, "%Y-%m-%dT%H:%M:%S")))
+        except ValueError:
+            continue
+        if age > DAY:
+            ps.say(f"delete docker volume {v[:12]} (anonymous, unused, {int(age / DAY)} days old)")
+            if not ps.dry:
+                run("docker", "volume", "rm", v)
+    dangling = run("docker", "images", "-qf", "dangling=true").stdout.split()
+    if dangling:
+        ps.say(f"delete {len(dangling)} dangling docker image(s)")
+        if not ps.dry:
+            run("docker", "image", "prune", "-f")
+
+
+def caches(cfg, ps):
+    limit = float(cfg["DEVCLEAN_CACHE_MAX_GB"]) * 1024 ** 3
+    if limit <= 0:
+        return
+    cache = os.environ.get("XDG_CACHE_HOME", os.path.join(HOME, ".cache"))
+    for path, what in ((os.path.join(cache, "pip"), "pip cache"), (os.path.join(HOME, ".npm", "_cacache"), "npm cache")):
+        if os.path.isdir(path) and size_of(path) > limit:
+            if installers_running():
+                print(f"devclean: {what} is over the limit but pip/npm is running: next pass", flush=True)
+                return
+            ps.delete(path, f"{what} over {cfg['DEVCLEAN_CACHE_MAX_GB']} GB")
+
+
+def free_bytes():
+    st = os.statvfs(HOME)
+    return st.f_bavail * st.f_frsize
+
+
+def main(argv):
+    cfg = load_config()
+    if argv[:1] == ["config"]:
+        for k, v in cfg.items():
+            print(f"{k}={shlex.quote(v)}")
+        return 0
+    if argv and argv[0] not in ("status", "--dry-run", "run"):
+        print(__doc__)
+        return 0 if argv[0] in ("-h", "--help", "help") else 2
+    dry = argv[:1] in (["status"], ["--dry-run"]) or "--dry-run" in argv
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("devclean: another pass is running", flush=True)
+        return 0
+    ps, before = Pass(dry), free_bytes()
+    cwds = process_cwds()
+    merged_worktrees(cfg, ps, cwds)
+    scratchpads(cfg, ps, cwds)
+    tmp_globs(cfg, ps, cwds)
+    docker(cfg, ps)
+    caches(cfg, ps)
+    after = free_bytes()
+    if dry:
+        print(f"devclean: would free about {human(ps.freed)} (files and worktrees; docker not counted)")
+    else:
+        print(f"devclean: freed {human(max(after - before, 0))}; {human(after)} free")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
